@@ -2,14 +2,21 @@
 
 Every function takes plain JSON values and returns a JSON-ready dict, so the
 same code serves the desktop window (pywebview) and the browser fallback
-(a local HTTP server). Nothing here touches the network.
+(a local HTTP server). The only network request is ``check_update``, and it
+runs only when the person clicks "Check for updates".
 """
 
 from __future__ import annotations
 
 import base64
 import io
+import json
 import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 
 import blackbar
 import cellsafe
@@ -25,15 +32,31 @@ NAME_KINDS = {"arabic": ismatch, "slavic": samename, "company": tradename}
 MAX_CSV_BYTES = 50 * 1024 * 1024
 
 
+REPO = "RealAoss/kitbag"
+RELEASES_API = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
+_RELEASE_PATH = re.compile(r"^/RealAoss/kitbag/releases(/latest|/tag/[A-Za-z0-9._-]+)?/?$")
+
+
 class UserError(ValueError):
-    """A message meant for the person using the app."""
+    """A message meant for the person using the app.
+
+    ``code`` is stable, so the page can show the message in the interface
+    language; ``str(exc)`` is the English text; ``params`` fill the
+    translated text (and ``detail`` carries a library's own message).
+    """
+
+    def __init__(self, code: str, message: str, **params) -> None:
+        super().__init__(message)
+        self.code = code
+        self.params = params
 
 
 def _kind(kind: str):
     try:
         return NAME_KINDS[kind]
     except KeyError:
-        raise UserError(f"unknown kind of name: {kind!r}") from None
+        raise UserError("unknown_kind", f"unknown kind of name: {kind!r}", value=str(kind)) from None
 
 
 # -- names -------------------------------------------------------------------
@@ -41,19 +64,30 @@ def _kind(kind: str):
 def names_compare(kind: str, a: str, b: str) -> dict:
     lib = _kind(kind)
     m = lib.compare(a or "", b or "")
+    flags = []  # kitbag's own notes, as codes the page translates
     if lib is tradename:
         pairs = [list(p) for p in (m.core_pairs + m.descriptor_pairs)]
         only_a, only_b = list(m.only_a), list(m.only_b)
-        legal = {"same": "same legal form", "different": "different legal forms",
-                 "compatible": "compatible legal forms"}.get(m.legal, m.legal or "")
+        legal_text = {"same": "same legal form", "different": "different legal forms",
+                      "compatible": "compatible legal forms"}
+        legal = legal_text.get(m.legal, m.legal or "")
+        lib_notes = [n for n in m.notes if n not in legal_text.values()]
         notes = list(m.notes) + ([legal] if legal else [])
+        if m.legal in legal_text:
+            flags.append("legal_" + m.legal)
+        elif legal:
+            lib_notes.append(legal)
     else:
         pairs = [list(p) for p in m.pairs]
         only_a, only_b = list(m.unmatched_a), list(m.unmatched_b)
         notes = list(getattr(m, "notes", []) or [])
+        lib_notes = list(notes)
         if m.reordered:
             notes.append("parts are in a different order")
+            flags.append("reordered")
     return {
+        "flags": flags,
+        "lib_notes": [str(n) for n in lib_notes],
         "score": round(m.score, 3),
         "match": m.score >= m.threshold,
         "threshold": m.threshold,
@@ -68,7 +102,7 @@ def names_dedupe(kind: str, text: str) -> dict:
     lib = _kind(kind)
     names = [line.strip() for line in (text or "").splitlines() if line.strip()]
     if len(names) > 20000:
-        raise UserError("at most 20,000 names at a time")
+        raise UserError("too_many_names", "at most 20,000 names at a time", max=20000)
     groups = lib.dedupe(names)
     return {"count": len(names), "groups": [[names[i] for i in g] for g in groups]}
 
@@ -82,21 +116,21 @@ def currencies() -> list:
 def amount_words(amount: str, currency: str) -> dict:
     amount = (amount or "").strip()
     if not amount:
-        raise UserError("type an amount")
+        raise UserError("no_amount", "type an amount")
     try:
         return {"ar": spelledout.money(amount, currency, lang="ar"),
                 "en": spelledout.money(amount, currency, lang="en")}
     except spelledout.SpelledOutError as exc:
-        raise UserError(str(exc)) from None
+        raise UserError("amount_error", str(exc), detail=str(exc)) from None
 
 
 def amount_check(figure: str, words: str, currency: str) -> dict:
     if not (figure or "").strip() or not (words or "").strip():
-        raise UserError("type both the figure and the words")
+        raise UserError("need_figure_and_words", "type both the figure and the words")
     try:
         r = spelledout.check(figure.strip(), words.strip(), currency or None)
     except spelledout.SpelledOutError as exc:
-        raise UserError(str(exc)) from None
+        raise UserError("amount_error", str(exc), detail=str(exc)) from None
     parsed = None
     if r.parsed is not None:
         parsed = f"{r.parsed.amount} {r.parsed.currency or ''}".strip()
@@ -127,7 +161,8 @@ class MaskSession:
         self.vault = blackbar.Vault()
 
     def mask(self, text: str, terms: str) -> dict:
-        names = [t.strip() for t in (terms or "").split(",") if t.strip()]
+        # a comma or an Arabic comma separates the terms
+        names = [t.strip() for t in re.split(r"[,،]", terms or "") if t.strip()]
         m = blackbar.mask(text or "", terms=names)
         self.vault = m.vault
         return {
@@ -176,7 +211,7 @@ def _reveal(text: str, findings) -> list:
 def glyph_scan(text: str, profile: str = "prompt") -> dict:
     text = text or ""
     if profile not in ("code", "prose", "prompt"):
-        raise UserError(f"unknown profile: {profile!r}")
+        raise UserError("unknown_profile", f"unknown profile: {profile!r}", value=str(profile))
     findings = ghostglyph.scan_text(text, profile=profile, min_severity="info")
     return {
         "chars": len(text),
@@ -192,16 +227,20 @@ def _decode_upload(data_b64: str) -> bytes:
     try:
         data = base64.b64decode(data_b64 or "", validate=True)
     except ValueError:
-        raise UserError("the file could not be read") from None
+        raise UserError("unreadable_file", "the file could not be read") from None
     if len(data) > MAX_CSV_BYTES:
-        raise UserError("the file is larger than 50 MB")
+        raise UserError("file_too_large", "the file is larger than 50 MB", max_mb=50)
     return data
+
+
+def _target(target: str) -> None:
+    if target not in cellsafe.TARGETS:
+        raise UserError("unknown_target", f"unknown target: {target!r}", value=str(target))
 
 
 def csv_audit(name: str, data_b64: str, target: str = "excel") -> dict:
     data = _decode_upload(data_b64)
-    if target not in cellsafe.TARGETS:
-        raise UserError(f"unknown target: {target!r}")
+    _target(target)
     report = cellsafe.audit(data, target=target)
     d = report.to_dict()
     return {
@@ -219,8 +258,7 @@ def csv_audit(name: str, data_b64: str, target: str = "excel") -> dict:
 
 def csv_fix(name: str, data_b64: str, target: str = "excel") -> dict:
     data = _decode_upload(data_b64)
-    if target not in cellsafe.TARGETS:
-        raise UserError(f"unknown target: {target!r}")
+    _target(target)
     decoded = csv_io.decode_bytes(data, "cp1252")
     hinted, text = csv_io.split_sep_hint(decoded.text)
     delimiter = hinted if hinted is not None else csv_io.sniff_delimiter(text)
@@ -237,6 +275,79 @@ def csv_fix(name: str, data_b64: str, target: str = "excel") -> dict:
         "changed": w.changed,
         "encoding": w.encoding,
     }
+
+
+# -- update check --------------------------------------------------------------
+
+def _version_tuple(text) -> tuple | None:
+    """``"v0.10.2"`` -> ``(0, 10, 2)``; None when it is not a plain version."""
+    m = re.fullmatch(r"\s*[vV]?(\d+(?:\.\d+)*)\s*", str(text or ""))
+    if not m:
+        return None
+    parts = [int(p) for p in m.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def is_release_url(url) -> bool:
+    """True only for a release page of this app on github.com."""
+    if not isinstance(url, str) or len(url) > 300:
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return (u.scheme == "https" and u.netloc == "github.com" and not u.query
+            and not u.fragment and bool(_RELEASE_PATH.match(u.path)))
+
+
+def check_update() -> dict:
+    """Ask GitHub for the latest release. One request, made only on a click.
+
+    Never raises: a failure comes back as ``{"status": "failed", "reason": ...}``
+    with reason ``offline``, ``rate_limited``, ``no_release`` or ``bad_response``.
+    """
+    from . import __version__
+    current = __version__
+    req = urllib.request.Request(RELEASES_API, headers={
+        "User-Agent": f"kitbag/{current}", "Accept": "application/vnd.github+json"})
+    fail = lambda reason: {"status": "failed", "reason": reason, "current": current}  # noqa: E731
+    try:
+        with urllib.request.urlopen(req, timeout=10) as res:
+            raw = res.read(1024 * 1024)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if code in (403, 429):
+            return fail("rate_limited")
+        if code == 404:
+            return fail("no_release")
+        return fail("bad_response")
+    except (urllib.error.URLError, OSError, ValueError):  # offline, DNS, timeout, TLS
+        return fail("offline")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        tag = data["tag_name"]
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return fail("bad_response")
+    latest, mine = _version_tuple(tag), _version_tuple(current)
+    if latest is None or mine is None:
+        return fail("bad_response")
+    url = data.get("html_url")
+    if not is_release_url(url):
+        url = RELEASES_PAGE
+    status = "newer" if latest > mine else ("current" if latest == mine else "ahead")
+    return {"status": status, "current": current, "latest": str(tag).strip().lstrip("vV"),
+            "url": url}
+
+
+def open_release(url: str) -> dict:
+    """Open a release page of this app in the default browser, nothing else."""
+    if not is_release_url(url):
+        raise UserError("bad_url", "only the kitbag release page on github.com can be opened")
+    webbrowser.open(url)
+    return {"opened": url}
 
 
 # -- dispatch ----------------------------------------------------------------
@@ -259,23 +370,30 @@ class Api:
             "csv_audit": csv_audit,
             "csv_fix": csv_fix,
             "versions": versions,
+            "check_update": check_update,
+            "open_release": open_release,
         }
 
     def dispatch(self, name: str, args) -> dict:
-        """Run one call; errors come back as ``{"error": message}``."""
+        """Run one call; errors come back as ``{"error": message, "code": ...}``.
+
+        ``error`` is English; ``code`` and ``params`` let the page show it in
+        the interface language.
+        """
         fn = self._table.get(name)
-        if fn is None:
+        if fn is None:  # a programming error, not something to translate
             return {"error": f"unknown call {name!r}"}
         if not isinstance(args, list):
-            return {"error": "arguments must be a list"}
+            return {"error": "arguments must be a list", "code": "bad_args", "params": {}}
         try:
             return {"result": fn(*args)}
         except UserError as exc:
-            return {"error": str(exc)}
+            return {"error": str(exc), "code": exc.code, "params": exc.params}
         except TypeError as exc:
-            return {"error": f"bad arguments for {name}: {exc}"}
+            return {"error": f"bad arguments for {name}: {exc}", "code": "bad_args", "params": {}}
         except Exception as exc:  # a library bug must not close the window
-            return {"error": f"{type(exc).__name__}: {exc}"}
+            detail = f"{type(exc).__name__}: {exc}"
+            return {"error": detail, "code": "internal", "params": {"detail": detail}}
 
 
 def versions() -> dict:

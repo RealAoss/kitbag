@@ -55,7 +55,9 @@ class Bridge:
             with open(path, "wb") as fh:
                 fh.write(base64.b64decode(data_b64))
         except OSError as exc:
-            return {"error": f"could not save: {exc.strerror or exc}"}
+            detail = str(exc.strerror or exc)
+            return {"error": f"could not save: {detail}", "code": "save_failed",
+                    "params": {"detail": detail}}
         return {"result": path}
 
 

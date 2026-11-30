@@ -3,9 +3,12 @@
 [![Build apps](https://github.com/RealAoss/kitbag/actions/workflows/build.yml/badge.svg)](https://github.com/RealAoss/kitbag/actions/workflows/build.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 A small desktop app for Windows and macOS with six offline text tools. It
-works without internet; nothing you type leaves the computer.
+works without internet; nothing you type leaves the computer. The interface
+is in English and Arabic.
 
 <p align="center"><img src="packaging/kitbag.png" width="96" alt=""></p>
+
+![kitbag comparing an Arabic name with its English spelling](docs/screenshot-en.png)
 
 | Tool | What it does | Library |
 |---|---|---|
@@ -20,6 +23,16 @@ Each tool is the real library, so its README tells you exactly what it does
 and what it does not do. In particular, **Mask for AI does not find names of
 people**: type them in the "Also mask" box, and read the masked text before
 you send it.
+
+## Arabic interface · العربية
+
+The switch at the bottom of the sidebar changes the whole interface between
+English and العربية; in Arabic the layout runs right to left. kitbag starts
+in Arabic when the system language is Arabic, and remembers your choice.
+A few messages that come from the libraries themselves (for example why a
+cheque does not match, or what a hidden character does) stay in English.
+
+![The Amounts in words tool with the Arabic interface](docs/screenshot-ar.png)
 
 ## Download
 
@@ -76,9 +89,16 @@ This program will not transfer any information to other networked systems
 unless specifically requested by the user or the person installing or
 operating it.
 
-kitbag makes no network connections. Text and files stay in memory or are
-saved only where you choose. The masking vault lives in memory and is gone
-when you close the window.
+The only network request kitbag makes is the update check, and only when you
+click *Check for updates*: it asks GitHub
+(`https://api.github.com/repos/RealAoss/kitbag/releases/latest`) for the
+latest release. It sends nothing but the request itself, with the app version
+in the User-Agent header. Nothing is sent at start-up or in the background.
+If a newer version exists, *Open the download page* opens the release page
+on github.com in your browser.
+
+Text and files stay in memory or are saved only where you choose. The masking
+vault lives in memory and is gone when you close the window.
 
 ## Uninstall
 

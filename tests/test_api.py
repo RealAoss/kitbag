@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import sys
@@ -6,10 +7,11 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
-from kitbag import api  # noqa: E402
+from kitbag import __version__, api  # noqa: E402
 from kitbag.app import make_server  # noqa: E402
 
 
@@ -122,6 +124,126 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("error", a.dispatch("amount_words", "not a list"))
         self.assertIn("error", a.dispatch("amount_words", [1, 2, 3, 4]))
         self.assertEqual(a.dispatch("currencies", [])["result"][0][0], "USD")
+
+
+class CodesTests(unittest.TestCase):
+    """Errors carry a stable code, so the page can translate them."""
+
+    def test_user_errors_have_codes(self):
+        a = api.Api()
+        cases = [
+            (("names_compare", ["martian", "a", "b"]), "unknown_kind"),
+            (("amount_words", ["", "USD"]), "no_amount"),
+            (("amount_words", ["abc", "USD"]), "amount_error"),
+            (("amount_check", ["1", "", "USD"]), "need_figure_and_words"),
+            (("glyph_scan", ["x", "poem"]), "unknown_profile"),
+            (("csv_audit", ["x.csv", "!!!", "excel"]), "unreadable_file"),
+            (("csv_audit", ["x.csv", "", "word"]), "unknown_target"),
+            (("currencies", "x"), "bad_args"),
+            (("amount_words", [1, 2, 3, 4]), "bad_args"),
+        ]
+        for (name, args), code in cases:
+            out = a.dispatch(name, args)
+            self.assertEqual(out.get("code"), code, (name, args, out))
+            self.assertIsInstance(out["error"], str)
+            self.assertIsInstance(out["params"], dict)
+        self.assertIn("detail", a.dispatch("amount_words", ["abc", "USD"])["params"])
+
+    def test_name_flags_and_library_notes(self):
+        r = api.names_compare("company", "General Motors Inc", "General Mills LLC")
+        self.assertEqual(r["flags"], ["legal_different"])
+        self.assertNotIn("different legal forms", r["lib_notes"])
+        self.assertTrue(r["lib_notes"])
+        r = api.names_compare("arabic", "محمد علي", "Ali Mohammed")
+        self.assertEqual(r["flags"], ["reordered"])
+        self.assertIn("parts are in a different order", r["notes"])
+
+    def test_arabic_comma_separates_terms(self):
+        m = api.MaskSession().mask("Acme and Globex", "Acme، Globex")
+        self.assertEqual(m["text"], "[TERM_1] and [TERM_2]")
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _release(tag, url="https://github.com/RealAoss/kitbag/releases/tag/v{v}"):
+    body = {"tag_name": tag, "html_url": url.format(v=tag.lstrip("v"))}
+    return _Resp(json.dumps(body).encode())
+
+
+class UpdateTests(unittest.TestCase):
+    URLOPEN = "kitbag.api.urllib.request.urlopen"
+
+    def check(self, **kw):
+        with mock.patch(self.URLOPEN, **kw) as m:
+            out = api.check_update()
+        return out, m
+
+    def test_newer(self):
+        out, m = self.check(return_value=_release("v0.10.0"))
+        self.assertEqual(out["status"], "newer")
+        self.assertEqual(out["latest"], "0.10.0")
+        self.assertEqual(out["url"], "https://github.com/RealAoss/kitbag/releases/tag/v0.10.0")
+        req = m.call_args[0][0]
+        self.assertEqual(req.full_url, "https://api.github.com/repos/RealAoss/kitbag/releases/latest")
+        self.assertEqual(req.get_header("User-agent"), f"kitbag/{__version__}")
+        self.assertEqual(m.call_args[1]["timeout"], 10)
+
+    def test_same_and_older(self):
+        self.assertEqual(self.check(return_value=_release("v" + __version__))[0]["status"], "current")
+        self.assertEqual(self.check(return_value=_release(__version__ + ".0"))[0]["status"], "current")
+        self.assertEqual(self.check(return_value=_release("v0.1.9"))[0]["status"], "ahead")
+
+    def test_numeric_not_text_comparison(self):
+        self.assertLess(api._version_tuple("0.9.0"), api._version_tuple("0.10.0"))
+        self.assertIsNone(api._version_tuple("latest"))
+
+    def test_strange_release_url_falls_back_to_the_release_page(self):
+        out = self.check(return_value=_release("v9.0.0", url="https://evil.example/x"))[0]
+        self.assertEqual(out["url"], api.RELEASES_PAGE)
+
+    def test_malformed_json(self):
+        self.assertEqual(self.check(return_value=_Resp(b"<html>"))[0],
+                         {"status": "failed", "reason": "bad_response", "current": __version__})
+        self.assertEqual(self.check(return_value=_Resp(b'{"name": "x"}'))[0]["reason"], "bad_response")
+        self.assertEqual(self.check(return_value=_release("nightly"))[0]["reason"], "bad_response")
+
+    def test_offline_and_timeout(self):
+        self.assertEqual(self.check(side_effect=urllib.error.URLError("no route"))[0]["reason"], "offline")
+        self.assertEqual(self.check(side_effect=TimeoutError("timed out"))[0]["reason"], "offline")
+
+    def test_rate_limited_and_missing(self):
+        def http(code):
+            return urllib.error.HTTPError(api.RELEASES_API, code, "x", {}, io.BytesIO(b""))
+        self.assertEqual(self.check(side_effect=http(403))[0]["reason"], "rate_limited")
+        self.assertEqual(self.check(side_effect=http(404))[0]["reason"], "no_release")
+        self.assertEqual(self.check(side_effect=http(500))[0]["reason"], "bad_response")
+
+    def test_dispatch_never_raises(self):
+        with mock.patch(self.URLOPEN, side_effect=RuntimeError("boom")):
+            out = api.Api().dispatch("check_update", [])
+        self.assertEqual(out["code"], "internal")
+
+    def test_open_only_this_apps_release_page(self):
+        good = "https://github.com/RealAoss/kitbag/releases/tag/v0.3.0"
+        with mock.patch("kitbag.api.webbrowser.open") as wb:
+            self.assertEqual(api.open_release(good), {"opened": good})
+            wb.assert_called_once_with(good)
+            for bad in ["https://github.com/RealAoss/other/releases/tag/v1",
+                        "http://github.com/RealAoss/kitbag/releases/tag/v1",
+                        "https://github.com.evil.example/RealAoss/kitbag/releases/tag/v1",
+                        "https://github.com/RealAoss/kitbag/releases/tag/v1?x=1",
+                        "https://github.com/RealAoss/kitbag/releases/../../evil",
+                        "file:///C:/Windows/notepad.exe", "javascript:alert(1)", None, 5]:
+                with self.assertRaises(api.UserError, msg=bad):
+                    api.open_release(bad)
+            self.assertEqual(api.Api().dispatch("open_release", ["https://example.com"])["code"], "bad_url")
+            wb.assert_called_once()
 
 
 class ServerTests(unittest.TestCase):
