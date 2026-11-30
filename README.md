@@ -72,9 +72,21 @@ macOS app on a Mac.
 
 ## Privacy
 
+This program will not transfer any information to other networked systems
+unless specifically requested by the user or the person installing or
+operating it.
+
 kitbag makes no network connections. Text and files stay in memory or are
 saved only where you choose. The masking vault lives in memory and is gone
 when you close the window.
+
+## Uninstall
+
+kitbag is not installed into the system and changes no system settings.
+
+- **Windows:** delete `kitbag-windows.exe`.
+- **macOS:** drag `kitbag.app` from Applications to the Trash.
+- **From source:** `pip uninstall kitbag`.
 
 ## License
 
